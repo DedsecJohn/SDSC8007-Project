@@ -185,7 +185,8 @@ def get_device() -> torch.device:
 
     优先级: cuda > mps > cpu
     ⚠️ MPS 需要配合 PYTORCH_ENABLE_MPS_FALLBACK=1 环境变量，
-    且 AdamW 需使用 eps=1e-6 + foreach=False 避免数值溢出。
+    且 AdamW 需使用 eps=1e-6；foreach 需按设备分支
+    (CUDA: True 提速 / MPS,CPU: False 规避 MPS foreach NaN bug)。
 
     Returns:
         torch.device: cuda > mps > cpu

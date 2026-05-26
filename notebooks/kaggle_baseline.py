@@ -336,8 +336,12 @@ def get_optimizer(model, lr, weight_decay):
             "lr": lr,
         },
     ]
-    # eps=1e-6 + foreach=False: 避免 DeBERTa 大梯度导致 AdamW 数值溢出
-    return AdamW(params, eps=1e-6, foreach=False)
+    # eps=1e-6: 避免 DeBERTa 大梯度导致 AdamW 数值溢出
+    # foreach 按设备分支:
+    #   - CUDA: foreach=True (fused 向量化 step，比逐参数循环快 5~15%)
+    #   - MPS / CPU: foreach=False (规避 MPS 后端 AdamW foreach 的 NaN bug)
+    use_foreach = torch.cuda.is_available()
+    return AdamW(params, eps=1e-6, foreach=use_foreach)
 
 
 def get_scheduler(optimizer, num_training_steps, warmup_ratio=0.1):

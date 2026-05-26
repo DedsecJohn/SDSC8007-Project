@@ -71,7 +71,9 @@ def smoke_test():
     )
     model = model.to(device)
 
-    optimizer = AdamW(model.parameters(), lr=2e-5, eps=1e-6, foreach=False)
+    # foreach 按设备分支: CUDA 上开启以加速，MPS/CPU 关闭避免 NaN
+    use_foreach = torch.cuda.is_available()
+    optimizer = AdamW(model.parameters(), lr=2e-5, eps=1e-6, foreach=use_foreach)
     criterion = nn.MSELoss()
 
     # -------- 3. 跑 3 个 training step --------

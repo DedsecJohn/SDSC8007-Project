@@ -19,8 +19,7 @@
 """
 
 # ⚠️ 必须在 import torch 之前设置！
-# DeBERTa 的 disentangled attention 中 XSoftmax / torch.gather / torch.einsum
-# 在 MPS 后端上部分算子未正确实现，会产生 NaN。
+# DeBERTa 的 disentangled attention 中 XSoftmax / torch.gather / torch.einsum 在 MPS 后端上部分算子未正确实现，会产生 NaN。
 # 设置 FALLBACK=1 后，不支持的 MPS 算子会自动回退到 CPU 执行，避免 NaN。
 import os
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -84,7 +83,13 @@ def get_optimizer(model: nn.Module, lr: float, weight_decay: float) -> AdamW:
             "lr": lr,
         },
     ]
-    return AdamW(optimizer_params, eps=1e-6, foreach=False)
+    # foreach 按设备分支:
+    #   - CUDA: foreach=True (PyTorch 默认)，fused 向量化 step，
+    #           比逐参数循环快 5~15%
+    #   - MPS / CPU: foreach=False，规避 MPS 后端 AdamW foreach
+    #           在部分 PyTorch 版本中触发 NaN / 断言失败的 bug
+    use_foreach = torch.cuda.is_available()
+    return AdamW(optimizer_params, eps=1e-6, foreach=use_foreach)
 
 
 # ============================================================
@@ -133,12 +138,19 @@ def train_one_epoch(
     scaler: GradScaler = None,
     max_grad_norm: float = 1.0,
     use_amp: bool = True,
+    accum_steps: int = 1,
 ) -> float:
     """
     执行一个 epoch 的训练。
 
     流程: DataLoader → forward → loss → backward → optimizer.step()
-    支持混合精度训练 (AMP)。
+    支持混合精度训练 (AMP) 和梯度累积 (gradient accumulation)。
+
+    梯度累积原理:
+      将 loss 除以 accum_steps, backward 累加梯度,
+      每 accum_steps 个 batch 才执行一次 optimizer.step()。
+      使有效 batch_size = batch_size * accum_steps, 在显存不足时
+      (如 deberta-v3-large) 仍能使用较大的等效 batch size。
 
     Args:
         model: 模型
@@ -149,22 +161,29 @@ def train_one_epoch(
         scaler: AMP GradScaler (仅 CUDA)
         max_grad_norm: 梯度裁剪阈值
         use_amp: 是否使用混合精度
+        accum_steps: 梯度累积步数 (默认 1 = 不累积, 行为等价原训练循环)
 
     Returns:
-        float: 平均训练 loss
+        float: 平均训练 loss (原始 loss, 未除以 accum_steps)
     """
     model.train()
     loss_meter = AverageMeter("train_loss")
     criterion = nn.MSELoss()
 
-    for batch in loader:
+    amp_enabled = use_amp and device.type == "cuda"
+    optimizer.zero_grad()
+    num_batches = len(loader)
+
+    for step, batch in enumerate(loader):
         input_ids = batch["input_ids"].to(device)
         attention_mask = batch["attention_mask"].to(device)
         labels = batch["labels"].to(device)
         batch_size = input_ids.size(0)
 
-        # 根据设备选择 AMP 策略
-        amp_enabled = use_amp and device.type == "cuda"
+        # 判断当前 step 是否需要触发 optimizer.step()
+        # 1) 每累积满 accum_steps 个 batch 触发一次
+        # 2) epoch 最后一个 batch 即使未累积满也要触发，避免残留梯度
+        is_step_boundary = ((step + 1) % accum_steps == 0) or ((step + 1) == num_batches)
 
         if amp_enabled and scaler is not None:
             # CUDA 混合精度训练
@@ -172,26 +191,33 @@ def train_one_epoch(
                 predictions = model(input_ids, attention_mask)
                 loss = criterion(predictions, labels)
 
-            optimizer.zero_grad()
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
+            # 梯度累积: loss 除以 accum_steps
+            scaler.scale(loss / accum_steps).backward()
+
+            if is_step_boundary:
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad()
+                scheduler.step()
         else:
             # 标准训练 (CPU / MPS / 不使用 AMP)
             predictions = model(input_ids, attention_mask)
             loss = criterion(predictions, labels)
+            (loss / accum_steps).backward()
 
-            optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-            optimizer.step()
+            if is_step_boundary:
+                nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                optimizer.step()
+                optimizer.zero_grad()
+                scheduler.step()
 
-        scheduler.step()
+        # 记录原始 loss (用于日志显示)
         loss_meter.update(loss.item(), n=batch_size)
 
     return loss_meter.avg
+
 
 
 # ============================================================
@@ -301,9 +327,12 @@ def train_one_fold(
         )
 
     # 创建优化器和调度器
+    #   num_training_steps 需按 accum_steps 换算: 累积累积满 accum_steps 才算一步
+    accum_steps = max(1, getattr(config, "gradient_accumulation_steps", 1))
     optimizer = get_optimizer(model, config.lr, config.weight_decay)
-    num_training_steps = len(train_loader) * config.epochs
+    num_training_steps = (len(train_loader) * config.epochs + accum_steps - 1) // accum_steps
     scheduler = get_scheduler(optimizer, num_training_steps, config.warmup_ratio)
+
 
     # AMP GradScaler (仅 CUDA)
     scaler = GradScaler() if (config.use_amp and device.type == "cuda") else None
@@ -313,12 +342,15 @@ def train_one_fold(
     patience_counter = 0
     best_epoch = -1
 
+    exp_tag = getattr(config, "exp_tag", "base")
     logger.info(f"{'='*60}")
-    logger.info(f"📂 Fold {fold} 开始训练")
+    logger.info(f"📂 [{exp_tag}] Fold {fold} 开始训练")
     logger.info(f"  训练样本: {len(train_loader.dataset)}, 验证样本: {len(val_loader.dataset)}")
-    logger.info(f"  Epochs: {config.epochs}, LR: {config.lr}, Batch: {config.batch_size}")
+    logger.info(f"  Epochs: {config.epochs}, LR: {config.lr}, Batch: {config.batch_size}, "
+                f"AccumSteps: {accum_steps} (有效 batch={config.batch_size * accum_steps})")
     logger.info(f"  AMP: {config.use_amp and device.type == 'cuda'}, 设备: {device}")
     logger.info(f"{'='*60}")
+
 
     for epoch in range(config.epochs):
         epoch_start = time.time()
@@ -333,7 +365,9 @@ def train_one_fold(
             scaler=scaler,
             max_grad_norm=config.max_grad_norm,
             use_amp=config.use_amp,
+            accum_steps=accum_steps,
         )
+
 
         # --- 验证 ---
         val_mcrmse, per_col_rmse = validate_one_epoch(
@@ -358,9 +392,14 @@ def train_one_fold(
             best_epoch = epoch + 1
             patience_counter = 0
 
-            # 保存最佳模型
-            save_path = os.path.join(config.output_dir, f"fold{fold}_best.pth")
+            # 保存最佳模型 (按 exp_tag 区分实验, 避免不同 backbone 互相覆盖)
+            #   exp_tag="base"  → base_fold0_best.pth   (与 Stage 2 baseline 命名风格兼容)
+            #   exp_tag="small" → small_fold0_best.pth
+            #   exp_tag="large" → large_fold0_best.pth
+            ckpt_name = f"{exp_tag}_fold{fold}_best.pth"
+            save_path = os.path.join(config.output_dir, ckpt_name)
             torch.save(model.state_dict(), save_path)
+
             logger.info(f"  ✅ 新最佳! MCRMSE={best_mcrmse:.4f} → 模型已保存: {save_path}")
         else:
             patience_counter += 1

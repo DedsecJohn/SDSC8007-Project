@@ -5,7 +5,8 @@
 > **任务**：多目标回归 — 对 8~12 年级英语学习者的作文在 6 个维度上评分
 > （cohesion, syntax, vocabulary, phraseology, grammar, conventions）
 > **评价指标**：MCRMSE (Mean Columnwise Root Mean Squared Error)
-> **当前阶段**：✅ Stage 2 Baseline 已完成（DeBERTa-v3-base + 5-Fold CV）
+> **当前阶段**：✅ Stage 3 完成（#A 单模 LB **0.462**），🟡 收尾阶段（Plan B 多 seed ensemble + 报告/PPT）
+
 
 ---
 
@@ -47,7 +48,16 @@ Project/
 │   ├── stage1_gpu_test.py            Stage 1 环境验证
 │   ├── stage1_hf_deberta_basics.py   HF Transformers 学习笔记代码
 │   ├── kaggle_baseline.py            ⭐ Kaggle 上一键跑的自包含脚本
-│   └── kaggle_inference_only.py      ⭐ 复用已训权重只做推理
+│   ├── kaggle_exp_backbone.py        ⭐ Stage 3 A-W35-1 · Backbone 规模对比 (small/large)
+│   ├── kaggle_exp_pooling.py         ⭐ Stage 3 A-W35-2 · Pooling 策略对比 (cls/attention/gem/max)
+│   ├── kaggle_exp_maxlen.py          ⭐ Stage 3 A-W35-4 · max_length=1024 扩展实验 (已淘汰)
+│   ├── kaggle_exp_head.py            ⭐ Stage 3 A-W35-3 · 2-layer MLP Head + Dropout 0.1 (#A 单模 winner)
+│   ├── kaggle_exp_head_multiseed.py  ⭐ 收尾 EXP-A6 · Plan B 多 seed (small_mlp_head × seeds 2024/7777)
+│   ├── kaggle_inference_only.py      ⭐ 单实验 5-fold ensemble 推理 (EXP_TAG 切换)
+│   └── kaggle_inference_ensemble.py  ⭐ 收尾推理 · 多 seed × 5-fold 加权平均 (15 模型)
+
+
+
 │
 ├── output/                         ← 本地训练产物 (fold*_best.pth, submission.csv)
 │
@@ -144,7 +154,7 @@ python notebooks/baseline.py         # 训练 + 推理一体
 | Pooling | **Mean Pooling (默认)** | 简单稳健；后续可切 CLS / Attention / GEM 对比 |
 | Head | Dropout + Linear(768 → 6) | 多目标回归标准头 |
 | Loss | **MSELoss** | 直接对齐 RMSE 评价指标 |
-| Optimizer | **AdamW** (`eps=1e-6`, `foreach=False`) | `eps=1e-6` 是 NLP 回归常用值；`foreach=False` 避免 MPS 上的 NaN BUG |
+| Optimizer | **AdamW** (`eps=1e-6`, `foreach=auto`) | `eps=1e-6` 是 NLP 回归常用值；`foreach` 按设备分支：CUDA=True 加速 5~15%，MPS/CPU=False 规避 MPS foreach NaN bug |
 | LR Schedule | Cosine with Warmup (`warmup_ratio=0.1`) | Transformer fine-tune 黄金配置 |
 | CV | 5-Fold **Stratified** (多标签分层) | 6 维标签均匀分布在每个 fold |
 | 训练加速 | **AMP** (CUDA 上 `autocast + GradScaler`) | 显存减半、速度提升 1.5~2× |
@@ -181,8 +191,8 @@ CFG = Config(
 
 | 指标 | 值 |
 |------|----|
-| Local CV (5-Fold MCRMSE) | _待在 Kaggle 跑完后填入_ |
-| Kaggle Public LB | _待提交后填入_ |
+| Local CV (5-Fold MCRMSE) | 0.5503 ± 0.0387 |
+| Kaggle Public LB | 0.510 |
 | 训练时长 | T4×2 上约 2–3 小时 |
 | 显存占用 | ~10 GB / GPU (bs=8, max_len=512, AMP) |
 
@@ -197,7 +207,7 @@ CFG = Config(
 | 现象 | 原因 | 解决 |
 |------|------|------|
 | MPS 上训练 loss=NaN | DeBERTa disentangled attention 在 MPS 上部分算子未正确实现 | 已在脚本开头设 `PYTORCH_ENABLE_MPS_FALLBACK=1` |
-| NaN / `eps` 过小 | AdamW 默认 `eps=1e-8` 在 fp16 训练下过小 | 已统一设 `eps=1e-6, foreach=False` |
+| NaN / `eps` 过小 | AdamW 默认 `eps=1e-8` 在 fp16 训练下过小 | 已统一设 `eps=1e-6`；`foreach` 按 `torch.cuda.is_available()` 分支（CUDA True / MPS,CPU False） |
 | MPS fp16 类型冲突 | DeBERTa 输出 fp16 与 Linear fp32 不匹配 | `forward` 里 MPS 设备上显式 `.float()` |
 
 ### ❓ Kaggle 上 `ValueError: Attempting to unscale FP16 gradients`？
@@ -223,13 +233,20 @@ DeBERTa-v3 tokenizer 依赖 SentencePiece；Kaggle 环境通常已预装，本�
 
 详见 [`docs/项目执行计划草案.md`](docs/项目执行计划草案.md)。核心实验：
 
-- [ ] **S3**: Backbone 尺寸对比（base vs large vs v3-xsmall）
-- [ ] **S3**: Pooling 策略对比（mean / cls / attention / gem）
-- [ ] **S4**: Layer-wise LR Decay（LLRD）
-- [ ] **S4**: AWP (Adversarial Weight Perturbation)
-- [ ] **S4**: 伪标签 (Pseudo Labeling) 使用 Feedback Prize 1/2 数据
-- [ ] **S5**: 模型融合（不同 backbone / pooling 加权平均）
-- [ ] **S5**: 最终报告 & 汇报 PPT
+- [x] **S3 · A-W35-1**: Backbone 尺寸对比（small / base / large）← ✅ 2026-04-19 完成，winner = **deberta-v3-small** (CV 0.5044 / LB 0.467)
+- [x] **S3 · A-W35-2**: Pooling 策略对比（cls / attention / gem / max）← ✅ 2026-04-20 完成，winner = **Mean Pooling**（其它全部劣于 Mean，Max 甚至发散至 CV 1.26）
+- [x] **S3 · A-W35-4**: max_length=1024 ← ❌ 2026-04-20 淘汰，CV 0.5227 ± 0.0365（vs ref 0.5044 ± 0.0160），std 翻倍,根因为 small 的 `max_position_embeddings=512` 外推 OOD + 小数据长上下文过拟合
+- [x] **S3 · A-W35-3**: 回归头 2 层 MLP（搭配 Dropout 0.1）← ✅ 完成，**CV 0.5025 / LB 0.462**（#A 单模 winner，CV→LB 放大 2.6×）
+- [ ] **S3 · A-W35-5**: roberta-large 多样性 ← ➖ **跳过**（改走 Plan B 同架构多 seed，离 ddl 最稳）
+- [ ] **收尾 EXP-A6 · Plan B**: small_mlp_head × seeds 42/2024/7777 → 15 模型 ensemble（脚本就绪 `kaggle_exp_head_multiseed.py` + `kaggle_inference_ensemble.py`，目标 LB ≤ 0.458）
+- [ ] **收尾**: 报告 + PPT + AI Tool Usage Statement + 答辩排练（#A 报告素材 `docs/report_section_A.md` 已就绪）
+
+> 注：Stage 4 (LLRD / AWP / 伪标签) 与 Stage 5 (跨 backbone 融合) 据其他成员报告，阶段性成果不理想，因ddl逼近停止进一步实验，待其他成员回传工作报告。
+
+
+实验进度详细记录：
+
+- 📊 [`docs/experiments_hao.md`](docs/experiments_hao.md) — A 方向（模型架构）实验表
 
 ---
 
@@ -238,6 +255,8 @@ DeBERTa-v3 tokenizer 依赖 SentencePiece；Kaggle 环境通常已预装，本�
 - 📘 [`docs/项目执行计划草案.md`](docs/项目执行计划草案.md) — 总计划 & 任务拆解
 - 📗 [`docs/deberta_study_notes.md`](docs/deberta_study_notes.md) — DeBERTa 论文核心要点笔记
 - 📙 [`docs/Kaggle操作手册.md`](docs/Kaggle操作手册.md) — Kaggle Notebook 完整操作 & FAQ
+- 📊 [`docs/experiments_hao.md`](docs/experiments_hao.md) — A 方向（模型架构）实验表
+
 
 ---
 
@@ -251,4 +270,23 @@ DeBERTa-v3 tokenizer 依赖 SentencePiece；Kaggle 环境通常已预装，本�
 
 ---
 
-**Last update:** 2026-04-17
+**Last update:** 2026-04-27
+
+## 📈 实验进度一览
+
+| Stage | 任务 | 状态 | 结果 |
+|-------|------|------|------|
+| Stage 2 | Baseline (deberta-v3-base + mean pooling) | ✅ | CV 0.5503 ± 0.0387 / LB 0.510 |
+| Stage 3 · A-W35-1 | Backbone 规模对比 (small/base/large) | ✅ | **small 获胜** · CV 0.5044 ± 0.0160 / LB **0.467** |
+| Stage 3 · A-W35-2 | Pooling 策略对比 (mean/cls/attention/gem/max) | ✅ | **Mean 获胜** · CV 0.5044 (与 EXP-A1a 同)；其它劣于 Mean，Max 发散 |
+| Stage 3 · A-W35-4 | max_length = 1024 | ❌ | CV 0.5227 ± 0.0365 (**+0.0183** / std +128%), 淘汰 — small 位置编码外推 OOD + 长上下文过拟合 |
+| Stage 3 · A-W35-3 ⭐ | 回归头: 2 层 MLP + Dropout 0.1 | ✅ | **#A 单模 winner** · CV **0.5025 ± 0.0234** / LB **0.462** (CV→LB 放大 2.6×) |
+| Stage 3 · A-W35-5 | roberta-large 多样性 | ➖ | 跳过 (改走 Plan B 多 seed ensemble) |
+| 收尾 · EXP-A6 (Plan B) | 多 seed ensemble (small_mlp_head × seeds 42/2024/7777, 15 模型) | ⏳ | 脚本就绪 (`kaggle_exp_head_multiseed.py` + `kaggle_inference_ensemble.py`)，目标 LB ≤ 0.458 |
+| 收尾 · 报告 / PPT | #A 报告素材 + AI Tool Usage Statement + 答辩排练 | 🟡 | `docs/report_section_A.md` 已就绪 (英文 / PPT 7 节对齐) |
+| Stage 4 | LLRD / AWP / 伪标签 | ⬜ | 等待报告中 |
+| Stage 5 | 跨 backbone 模型融合 | ⬜ | 等待报告中 |
+
+**当前 #A 单模 LB 最佳**: **0.462** (EXP-A3 · deberta-v3-small · mean pooling · 2-layer MLP head)
+**Top-5 LB 分数线** (参考目标): ~0.433
+

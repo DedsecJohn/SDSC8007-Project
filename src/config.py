@@ -52,6 +52,10 @@ class Config:
     max_grad_norm: float = 1.0     # 梯度裁剪
     use_amp: bool = True           # 混合精度训练
     early_stopping_patience: int = 2  # 早停耐心值
+    gradient_accumulation_steps: int = 1  # 梯度累积步数 (有效 batch = batch_size * accum_steps)
+
+    # ==================== 实验追踪 ====================
+    exp_tag: str = "base"          # 实验 tag，用于区分不同实验的 checkpoint 文件名
 
     # ==================== 派生属性 ====================
     @property
